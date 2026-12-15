@@ -15,6 +15,8 @@ class Settings:
     offline: bool
     dtype: str
     cpu_autocast: str
+    cpu_weights: str
+    cpu_flash_sdp: str
     cpu_threads: int
     license_key: str
     port: int
@@ -51,6 +53,17 @@ def _model_id_from_env_or_cache() -> str:
         return ""
 
 
+def _choice(name: str, allowed: tuple[str, ...], default: str) -> str:
+    """An env var restricted to a few spellings. A typo must not silently pick
+    a mode the operator did not ask for, so an unknown value warns and falls
+    back to the default."""
+    value = os.environ.get(name, default).strip().lower() or default
+    if value not in allowed:
+        logger.warning(f"{name}={value!r} is not one of {allowed}; using {default!r}")
+        return default
+    return value
+
+
 def _init() -> Settings:
     model_id = _model_id_from_env_or_cache()
     offline = os.environ.get("JINA_OFFLINE", "0") == "1"
@@ -79,6 +92,15 @@ def _init() -> Settings:
         offline=offline,
         dtype=os.environ.get("JINA_DTYPE", "float16").lower(),
         cpu_autocast=os.environ.get("JINA_CPU_AUTOCAST", "auto").lower(),
+        # Precision of the weights held in memory on CPU. "auto" widens
+        # bf16/fp16 weights to fp32 unless the CPU has native bf16; "fp32"
+        # always widens (about twice the weight memory); "native" keeps them
+        # as stored. See Family._apply_cpu_weights.
+        cpu_weights=_choice("JINA_CPU_WEIGHTS", ("auto", "fp32", "native"), "auto"),
+        # Torch's fused CPU attention kernel. "auto" turns it off only where it
+        # is slow (bf16 on aarch64); "off"/"on" force it. See
+        # Family._configure_cpu_flash_sdp.
+        cpu_flash_sdp=_choice("JINA_CPU_FLASH_SDP", ("auto", "on", "off"), "auto"),
         cpu_threads=cpu_threads,
         license_key=os.environ.get("JINA_LICENSE_KEY", ""),
         port=int(os.environ.get("PORT", 8080)),

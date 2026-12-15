@@ -47,9 +47,11 @@ class Family(ABC):
 
     def load(self) -> None:
         self._load()
+        self._apply_cpu_weights()
         self._detect_task_kwarg()
         self._load_tokenizer()
         self._finalize_cpu_bf16()
+        self._configure_cpu_flash_sdp()
 
     def alive(self) -> bool:
         """Still able to answer. A Transformers model in memory always is; a
@@ -188,6 +190,95 @@ class Family(ABC):
                 f"Could not load tokenizer ({e}); token counts will be estimated, "
                 f"which affects both reported usage and the over-length refusal"
             )
+
+    def _low_precision_weights(self) -> bool:
+        """True if any parameter is held as bf16 or fp16."""
+        import torch
+
+        model = self.model
+        if not isinstance(model, torch.nn.Module):
+            return False
+        return any(p.dtype in (torch.bfloat16, torch.float16) for p in model.parameters())
+
+    def _apply_cpu_weights(self) -> None:
+        """Hold the weights in fp32 on CPU, unless the CPU runs bf16 natively.
+
+        Transformers 5 loads a checkpoint in the dtype it was saved in, so the
+        v5 models arrive as bf16 even on a CPU where bf16 is not accelerated.
+        There the bf16 kernels are the slow ones (on aarch64, ~8x slower than
+        fp32 on a large image) and they round differently on x86 and arm, so the
+        same input embeds to slightly different vectors on the two. fp32 is
+        faster and gives the same vectors on both, at about twice the weight
+        memory.
+
+        JINA_CPU_WEIGHTS: ``auto`` (default) widens unless the CPU has native
+        bf16 (AMX / AVX512_BF16), where bf16 autocast is the faster path;
+        ``fp32`` always widens; ``native`` keeps the weights as stored.
+        No effect on GPU.
+        """
+        import torch
+
+        if settings.device != "cpu":
+            return
+        mode = settings.cpu_weights
+        if not isinstance(self.model, torch.nn.Module):
+            return
+        if mode == "native":
+            logger.info("CPU weights: kept as stored (JINA_CPU_WEIGHTS=native)")
+            return
+        if mode == "auto" and _cpu_supports_bf16():
+            logger.info(
+                "CPU weights: kept as stored (native bf16 available; "
+                "force fp32 with JINA_CPU_WEIGHTS=fp32)"
+            )
+            return
+        if not self._low_precision_weights():
+            logger.info("CPU weights: already fp32")
+            return
+        self.model.float()
+        logger.info(
+            f"CPU weights: widened to fp32 (JINA_CPU_WEIGHTS={mode}); "
+            "roughly twice the weight memory, faster without native bf16"
+        )
+
+    def _configure_cpu_flash_sdp(self) -> None:
+        """Choose whether torch's fused CPU attention kernel is used.
+
+        On aarch64 that kernel is ~15x slower in bf16 than in fp32 (its bf16
+        matrix products fall back to scalar loops), and on a large image it is
+        most of the request. The plain attention path is fast in bf16, so under
+        bf16 on aarch64 the kernel is turned off. With fp32 weights it is fast
+        and stays on.
+
+        JINA_CPU_FLASH_SDP: ``auto`` (default) turns it off only for bf16/fp16
+        compute on aarch64; ``off`` / ``on`` force it. No effect on GPU. The
+        plain path builds the full attention score matrix, so memory grows with
+        the square of the sequence length.
+        """
+        import platform
+
+        import torch
+
+        if settings.device != "cpu":
+            return
+        mode = settings.cpu_flash_sdp
+        if mode == "on":
+            torch.backends.cuda.enable_flash_sdp(True)
+            logger.info("CPU flash attention: on (JINA_CPU_FLASH_SDP=on)")
+            return
+        if mode == "off":
+            torch.backends.cuda.enable_flash_sdp(False)
+            logger.info("CPU flash attention: off (JINA_CPU_FLASH_SDP=off)")
+            return
+        low = self._low_precision_weights() or self.cpu_bf16
+        if platform.machine().lower() in ("aarch64", "arm64") and low:
+            torch.backends.cuda.enable_flash_sdp(False)
+            logger.info(
+                "CPU flash attention: off (bf16 on aarch64 is slow in that kernel; "
+                "JINA_CPU_FLASH_SDP=on restores it)"
+            )
+        else:
+            logger.info("CPU flash attention: on (default)")
 
     def _finalize_cpu_bf16(self) -> None:
         """Decide whether to use CPU bf16 autocast, once the model is loaded.
