@@ -153,6 +153,13 @@ ENV JINA_LICENSE_SECRET=${LICENSE_SECRET}
 # Sapphire Rapids+, or AVX512_BF16 on Cooper Lake / AMD Zen4). Measured 1.8-2.5x
 # encode throughput at batch with cos-sim ~0.9999 vs fp32. Auto-detected from
 # /proc/cpuinfo; force with -e JINA_CPU_AUTOCAST=bf16 or disable with =off.
+#
+# CPU weights: transformers loads the v5 models as bf16, which is slow where the
+# CPU has no native bf16 (an Apple-silicon or ARM host, or amd64 under
+# emulation). The server widens them to fp32 there: faster, the same vectors on
+# arm64 and amd64, at about twice the weight memory. Keep them as stored with
+# -e JINA_CPU_WEIGHTS=native, widen on every CPU with =fp32. Torch's fused CPU
+# attention kernel is off for bf16 on aarch64 (JINA_CPU_FLASH_SDP=on|off).
 
 LABEL org.opencontainers.image.source=https://github.com/jina-ai/jina-on-prem
 LABEL org.opencontainers.image.description="Jina AI air-gapped embedding/reranker model - CPU variant"

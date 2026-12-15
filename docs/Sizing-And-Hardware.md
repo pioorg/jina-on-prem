@@ -86,6 +86,17 @@ Two ways to stay inside a RAM budget: cap documents per request at the client an
 
 These are the model's own batching defaults, not a jina-on-prem setting - there is no knob in the container to change them.
 
+## CPU: weight precision
+
+The v5 models are stored as bf16. On a CPU without native bf16 (Apple silicon, ARM servers, amd64 under emulation) the bf16 kernels are the slow ones, so the server widens the weights to fp32 when it loads them. That is faster, and the same input then embeds to the same vector on arm64 and amd64. The price is about twice the weight memory: measured on `jina-embeddings-v5-omni-nano`, roughly 4.6 GB resident instead of about 1 GB, so give the container 6 GB or more.
+
+| Variable | Values | Effect |
+|---|---|---|
+| `JINA_CPU_WEIGHTS` | `auto` (default), `fp32`, `native` | `auto` widens unless the CPU has native bf16 (AMX, AVX512_BF16), where bf16 autocast is the faster path. `fp32` always widens. `native` keeps the weights as stored, for the lowest memory. |
+| `JINA_CPU_FLASH_SDP` | `auto` (default), `on`, `off` | Torch's fused CPU attention kernel. `auto` turns it off only for bf16 on aarch64, where it is about 15x slower than in fp32. Off, attention builds the full score matrix, so memory grows with the square of the input length. |
+
+On an M3 Pro, one large photo (1546x1213) took about 51 s before this and about 7 s with fp32 weights; a 640x480 image went from about 5 s to about 1.5 s. Text is unaffected. With `JINA_CPU_WEIGHTS=native` the large photo takes about 14 s, because the fused attention kernel is switched off.
+
 ## Disk planning
 
 ```mermaid
